@@ -16,7 +16,11 @@ Departamento de Ingeniería Eléctrica
 ![License](https://img.shields.io/badge/license-GPLv3-orange)
 ![Version](https://img.shields.io/badge/version-1.3.3-brightgreen)
 
-## ✨ Latest Features (v1.3.3)
+## ✨ Latest Features (v1.3.4)
+- Removed last_device persistence and cleared device_combo on startup.
+- Captured minipro -d output, parsed image/ICP refs, searched img/, and added a zoomable diagram dialog.
+- Restricted img/ lookup to the script directory and silenced missing-file/ref logs.
+- Logged "Copy entire /img subfolder from original xgecu utility into minipro-gui main folder" when minipro -d references an image and img/ is missing.
 
 ### 🎯 Searchable Device Dropdown
 - **Pre-loaded Common Devices**: 40+ popular chips (EEPROM, EPROM, SPI Flash, GAL/PAL, MCUs)

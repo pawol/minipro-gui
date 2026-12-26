@@ -15,10 +15,11 @@ import os
 import re
 
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QMessageBox, QFileDialog
+    QApplication, QMainWindow, QMessageBox, QFileDialog,
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QPushButton, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSettings
-from PyQt6.QtGui import QFont, QTextCursor, QColor, QPalette
+from PyQt6.QtGui import QFont, QTextCursor, QColor, QPalette, QPixmap
 
 from ui_minipro import Ui_MiniProGUI
 
@@ -30,15 +31,15 @@ from ui_minipro import Ui_MiniProGUI
 class CommandThread(QThread):
     """Thread for running minipro commands without blocking the GUI."""
 
-    output_received  = pyqtSignal(str)
-    error_received   = pyqtSignal(str)
-    finished_signal  = pyqtSignal(int)
-    progress_update  = pyqtSignal(int, str)   # (percentage, status_text)
-    debug_output     = pyqtSignal(str)
+    output_received = pyqtSignal(str)
+    error_received = pyqtSignal(str)
+    finished_signal = pyqtSignal(int)
+    progress_update = pyqtSignal(int, str)  # (percentage, status_text)
+    debug_output = pyqtSignal(str)
 
     def __init__(self, command, debug_mode=False):
         super().__init__()
-        self.command    = command
+        self.command = command
         self.debug_mode = debug_mode
 
     # ── Progress parsing ──────────────────────────────────────────────────
@@ -73,15 +74,15 @@ class CommandThread(QThread):
             if self.debug_mode:
                 self.debug_output.emit("[PROGRESS] Detected: Erasing operation")
 
-        # Percentage pattern  e.g. "Writing jedec file... 50%"
+        # Percentage pattern e.g. "Writing jedec file... 50%"
         pct = re.search(r'(\d+)\s*%', clean_line)
         if pct:
             percentage = int(pct.group(1))
-            operation  = (
-                "Writing"   if "writing"   in low else
-                "Reading"   if "reading"   in low else
+            operation = (
+                "Writing" if "writing" in low else
+                "Reading" if "reading" in low else
                 "Verifying" if "verifying" in low else
-                "Erasing"   if "erasing"   in low else
+                "Erasing" if "erasing" in low else
                 "Progress"
             )
             self.progress_update.emit(percentage, f"{operation}: {percentage}%")
@@ -90,7 +91,7 @@ class CommandThread(QThread):
                     f"[PROGRESS] Percentage found: {percentage}% (operation: {operation})"
                 )
 
-        # Byte progress  e.g. "1024/4096 bytes"
+        # Byte progress e.g. "1024/4096 bytes"
         bm = re.search(r'(\d+)\s*[/\s]+\s*(\d+)\s*(?:bytes|B|b)', clean_line, re.IGNORECASE)
         if bm:
             current, total = int(bm.group(1)), int(bm.group(2))
@@ -102,7 +103,7 @@ class CommandThread(QThread):
                         f"[PROGRESS] Bytes found: {current}/{total} -> {percentage}%"
                     )
 
-        # Time + OK  e.g. "3.37 Sec  OK"
+        # Time + OK e.g. "3.37 Sec OK"
         if re.search(r'([\d.]+)\s*(ms|sec|s)\s+ok', low):
             self.progress_update.emit(100, "Complete!")
             if self.debug_mode:
@@ -132,7 +133,7 @@ class CommandThread(QThread):
             # stdbuf disabled - was injecting stray bytes into the stream
             # import shutil
             # if shutil.which('stdbuf'):
-            #     command = f"stdbuf -o0 -e0 {self.command}"
+            # command = f"stdbuf -o0 -e0 {self.command}"
 
             process = subprocess.Popen(
                 command,
@@ -204,7 +205,7 @@ class CommandThread(QThread):
                         if not ch:
                             break
                         if ch == '\r':
-                            cur = ""   # CR resets the line; discard fragment
+                            cur = ""  # CR resets the line; discard fragment
                         else:
                             cur += ch
                             if ch == '\n':
@@ -220,7 +221,7 @@ class CommandThread(QThread):
                 t_err = threading.Thread(target=read_stderr, daemon=True)
                 t_out = threading.Thread(target=read_stdout, daemon=True)
                 t_err.start(); t_out.start()
-                t_err.join();  t_out.join()
+                t_err.join(); t_out.join()
 
             returncode = process.wait()
             self.finished_signal.emit(returncode)
@@ -228,6 +229,41 @@ class CommandThread(QThread):
         except Exception as exc:
             self.error_received.emit(f"Error executing command: {exc}")
             self.finished_signal.emit(-1)
+
+
+class DeviceListThread(QThread):
+    """Background thread for querying supported devices from the connected programmer."""
+
+    devices_loaded = pyqtSignal(list)
+
+    def run(self):
+        try:
+            result = subprocess.run(
+                ["minipro", "-l"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                self.devices_loaded.emit([])
+                return
+            devices = []
+            for line in result.stdout.split('\n'):
+                line = line.strip()
+                if not line or line.startswith('-') or line.startswith('Device'):
+                    continue
+                if any(k in line.lower() for k in ['supported', 'device', 'name']):
+                    continue
+                parts = line.split()
+                if parts:
+                    name = parts[0]
+                    if (name and not name.startswith('#') and
+                            name.lower() not in ['note:', 'warning:', 'error:', 'found', 'total']):
+                        devices.append(name)
+            self.devices_loaded.emit(sorted(set(devices)))
+        except Exception:
+            self.devices_loaded.emit([])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -241,17 +277,28 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
         super().__init__()
 
         self.current_thread = None
-        self.device_thread  = None
-        self.settings       = QSettings("MiniProGUI", "T48Programmer")
+        self.device_thread = None
+        self._last_command = ""
+        self._startup_detect_pending = False
+        self._device_info_capture = False
+        self._device_info_lines = []
+        self.settings = QSettings("MiniProGUI", "T48Programmer")
 
         # Build the UI from ui_minipro.py
         self.setup_ui(self)
 
+        # Hide and remove the manual "Load Device List" button
+        if hasattr(self, "refresh_btn"):
+            self.refresh_btn.setVisible(False)
+            self.refresh_btn.setParent(None)
+            self.refresh_btn.deleteLater()
+
         # Wire up signals that the UI class left unconnected
         self._connect_signals()
 
-        self.populate_common_devices()
         self.restore_settings()
+        self._startup_detect_pending = True
+        QTimer.singleShot(0, self.detect_programmer)
 
     # ── Signal wiring ─────────────────────────────────────────────────────
 
@@ -263,7 +310,6 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
         self.detect_btn.clicked.connect(self.detect_programmer)
         self.query_btn.clicked.connect(self.query_supported)
         self.hw_check_btn.clicked.connect(self.hardware_check)
-        self.refresh_btn.clicked.connect(self.load_device_list)
         self.device_info_btn.clicked.connect(self.get_device_info)
         self.clear_device_btn.clicked.connect(lambda: self.device_combo.clearEditText())
         self.read_id_btn.clicked.connect(self.read_chip_id)
@@ -299,33 +345,11 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
 
     # ── Initialisation helpers ────────────────────────────────────────────
 
-    def populate_common_devices(self):
-        """Populate dropdown with commonly used devices."""
-        common_devices = [
-            # EEPROM
-            "AT28C64@DIP28", "AT28C256@DIP28", "AT29C256@DIP28", "AT29C512@DIP28",
-            # EPROM
-            "27C64@DIP28", "27C128@DIP28", "27C256@DIP28", "27C512@DIP28",
-            # SPI Flash
-            "W25Q32JV@SOIC8", "W25Q64JV@SOIC8", "W25Q128JV@SOIC8",
-            "MX25L3206E@SOIC8", "MX25L6406E@SOIC8",
-            # GAL/PAL
-            "GAL16V8", "GAL16V8D", "GAL20V8", "GAL22V10",
-            "GAL16V8@PLCC20", "GAL16V8@DIP20", "GAL20V8@PLCC28",
-            # Microcontrollers
-            "ATMEGA328P@DIP28", "ATMEGA16@DIP40", "ATMEGA32@DIP40",
-            "PIC16F628A@DIP18", "PIC16F84A@DIP18", "PIC16F877A@DIP40",
-            # Logic ICs
-            "7404@DIP14", "7400@DIP14", "74HC00@DIP14", "74HC04@DIP14",
-        ]
-        self.device_combo.addItems(sorted(common_devices))
-        self.device_combo.setCurrentIndex(-1)
-
     def restore_settings(self):
         """Restore saved settings."""
-        last_device = self.settings.value("last_device", "")
-        if last_device:
-            self.device_combo.setCurrentText(last_device)
+        self.settings.remove("last_device")
+        self.device_combo.setCurrentIndex(-1)
+        self.device_combo.clearEditText()
 
         geometry = self.settings.value("window_geometry")
         if geometry:
@@ -349,12 +373,11 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
 
     def save_settings(self):
         """Persist current settings."""
-        self.settings.setValue("last_device",      self.device_combo.currentText())
-        self.settings.setValue("window_geometry",  self.saveGeometry())
-        self.settings.setValue("last_read_file",   self.read_file.text())
-        self.settings.setValue("last_write_file",  self.write_file.text())
+        self.settings.setValue("window_geometry", self.saveGeometry())
+        self.settings.setValue("last_read_file", self.read_file.text())
+        self.settings.setValue("last_write_file", self.write_file.text())
         self.settings.setValue("last_memory_type", self.memory_type.currentText())
-        self.settings.setValue("last_format",      self.file_format.currentText())
+        self.settings.setValue("last_format", self.file_format.currentText())
 
     def closeEvent(self, event):
         self.save_settings()
@@ -451,6 +474,7 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
             )
             return
 
+        self._last_command = command.strip()
         self.log_console(f"$ minipro {command}\n", color="#4fc3f7")
         self.statusBar().showMessage("Running command...")
         self.progress_bar.setVisible(True)
@@ -461,7 +485,7 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
             f"minipro {command}",
             self.debug_mode.isChecked()
         )
-        self.current_thread.output_received.connect(self.log_console)
+        self.current_thread.output_received.connect(self._on_command_output)
         self.current_thread.error_received.connect(
             lambda msg: self.log_console(msg, color="#f44336")
         )
@@ -474,16 +498,31 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
 
     def command_finished(self, returncode):
         """Handle command completion."""
+        startup_detect = self._startup_detect_pending and self._last_command == "-k"
+        if self._last_command == "-k":
+            self._startup_detect_pending = False
+        if self._device_info_capture:
+            self._device_info_capture = False
+            self._show_device_info_diagram(self._device_info_lines)
+            self._device_info_lines = []
+
         QTimer.singleShot(2000, lambda: self.progress_bar.setVisible(False))
         if returncode == 0:
             self.statusBar().showMessage("Command completed successfully", 3000)
             self.log_console("\n✓ Command completed successfully\n", color="#4caf50")
             self.progress_bar.setValue(100)
             self.progress_label.setText("Complete!")
+            if self._last_command == "-k":
+                self.load_device_list()
         else:
             self.statusBar().showMessage(f"Command failed with code {returncode}", 5000)
             self.log_console(f"\n✗ Command failed with exit code {returncode}\n", color="#f44336")
             self.progress_label.setText("Failed")
+            if startup_detect:
+                self.log_console(
+                    "ℹ No programmer detected at startup; connect one and click Detect Programmer.\n",
+                    color="#ffb74d"
+                )
 
     # ── Device Info tab actions ───────────────────────────────────────────
 
@@ -504,60 +543,32 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
             self.run_command("-t")
 
     def load_device_list(self):
-        """Load all supported devices into the dropdown."""
-        reply = QMessageBox.question(
-            self, "Load Device List",
-            "This will load 13,000+ supported devices into the dropdown.\n"
-            "This may take a few moments.\n\nContinue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        """Load all supported devices from the detected programmer into the dropdown."""
+        if self.device_thread and self.device_thread.isRunning():
             return
-
+        self._saved_device_text = self.device_combo.currentText().strip()
         self.device_combo.clear()
         self.device_combo.addItem("Loading devices...")
         self.device_combo.setEnabled(False)
-
-        class DeviceListThread(QThread):
-            devices_loaded = pyqtSignal(list)
-
-            def run(self):
-                try:
-                    result = subprocess.run(
-                        ["minipro", "-l"], capture_output=True, text=True, timeout=30
-                    )
-                    devices = []
-                    for line in result.stdout.split('\n'):
-                        line = line.strip()
-                        if not line or line.startswith('-') or line.startswith('Device'):
-                            continue
-                        if any(k in line.lower() for k in ['supported', 'device', 'name']):
-                            continue
-                        parts = line.split()
-                        if parts:
-                            name = parts[0]
-                            if (name and not name.startswith('#') and
-                                    name.lower() not in ['note:', 'warning:', 'error:', 'found', 'total']):
-                                devices.append(name)
-                    self.devices_loaded.emit(sorted(set(devices)))
-                except Exception:
-                    self.devices_loaded.emit([])
+        self.statusBar().showMessage("Loading devices from detected programmer...")
 
         self.device_thread = DeviceListThread()
         self.device_thread.devices_loaded.connect(self.populate_device_list)
         self.device_thread.start()
 
     def populate_device_list(self, devices):
+        saved_text = getattr(self, "_saved_device_text", "")
         self.device_combo.clear()
         self.device_combo.setEnabled(True)
         if devices:
-            self.device_combo.addItems(sorted(devices))
+            self.device_combo.addItems(sorted(set(devices)))
+            self.device_combo.setCurrentIndex(-1)
             self.statusBar().showMessage(f"Loaded {len(devices)} devices", 3000)
-            self.log_console(f"✓ Loaded {len(devices)} devices into dropdown\n", color="#4caf50")
+            self.log_console(f"✓ Loaded {len(devices)} devices for detected programmer\n", color="#4caf50")
         else:
             QMessageBox.warning(
                 self, "Load Failed",
-                "Failed to load device list. Make sure minipro is installed."
+                "Failed to load device list. Make sure a programmer is connected and minipro is installed."
             )
             self.statusBar().showMessage("Failed to load devices", 3000)
 
@@ -566,7 +577,144 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
         if not device:
             QMessageBox.warning(self, "Device Required", "Please select or enter a device name.")
             return
+        self._device_info_capture = True
+        self._device_info_lines = []
         self.run_command(f'-d "{device}"')
+
+    def _on_command_output(self, message):
+        self.log_console(message)
+        if self._device_info_capture:
+            self._device_info_lines.append(message)
+
+    def _img_dirs(self):
+        return [os.path.join(os.path.dirname(os.path.abspath(__file__)), "img")]
+
+    def _find_image_in_img_dir(self, ref_name):
+        ref_name = ref_name.strip().strip('"\'')
+        if not ref_name:
+            return None
+        exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+        base, ext = os.path.splitext(ref_name)
+        candidates = [ref_name] if ext else [ref_name + e for e in exts]
+
+        for img_dir in self._img_dirs():
+            if not os.path.isdir(img_dir):
+                continue
+            entries = {f.lower(): os.path.join(img_dir, f) for f in os.listdir(img_dir)}
+            for cand in candidates:
+                hit = entries.get(cand.lower())
+                if hit and os.path.isfile(hit):
+                    return hit
+            if not ext:
+                target_lower = ref_name.lower()
+                for fname_lower, full_path in entries.items():
+                    f_base, f_ext = os.path.splitext(fname_lower)
+                    if f_base == target_lower and f_ext in exts and os.path.isfile(full_path):
+                        return full_path
+        return None
+
+    def _extract_image_refs(self, lines):
+        joined = "\n".join(lines)
+        refs = []
+        # 1. Jawne nazwy plików graficznych (np. ICP002.JPG)
+        for m in re.finditer(r'([A-Za-z0-9_\-]+\.(?:jpg|jpeg|png|bmp|webp))', joined, re.IGNORECASE):
+            val = m.group(1)
+            if val.lower() not in [r.lower() for r in refs]:
+                refs.append(val)
+        # 2. Wzorce bez rozszerzenia (np. ICP002)
+        for m in re.finditer(r'\b(ICP[_-]?\d+)\b', joined, re.IGNORECASE):
+            val = m.group(1)
+            if not any(r.lower().startswith(val.lower() + ".") for r in refs):
+                if val.lower() not in [r.lower() for r in refs]:
+                    refs.append(val)
+        return refs
+
+    def _show_device_info_diagram(self, lines):
+        refs = self._extract_image_refs(lines)
+        if not refs:
+            return
+
+        img_dirs = self._img_dirs()
+        if not any(os.path.isdir(d) for d in img_dirs):
+            self.log_console(
+                "Copy entire /img subfolder from original xgecu utility into minipro-gui main folder\n",
+                color="#ffb74d"
+            )
+            return
+
+        img_path = None
+        matched_ref = None
+        for ref in refs:
+            found = self._find_image_in_img_dir(ref)
+            if found:
+                img_path = found
+                matched_ref = ref
+                break
+
+        if not img_path:
+            return
+
+        pixmap = QPixmap(img_path)
+        if pixmap.isNull():
+            self.log_console(f"✗ Nie udało się wczytać obrazu: {img_path}\n", color="#f44336")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Schemat połączeń — {os.path.basename(img_path)}")
+        dialog.resize(820, 620)
+
+        layout = QVBoxLayout(dialog)
+        header = QLabel(f"Źródło: {matched_ref}  |  Plik: {img_path}")
+        layout.addWidget(header)
+
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        img_label = QLabel()
+        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_label.setPixmap(pixmap)
+        img_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        scroll.setWidget(img_label)
+        layout.addWidget(scroll)
+
+        btn_row = QHBoxLayout()
+        scale_state = {"fit": True}
+
+        def apply_scale():
+            if scale_state["fit"]:
+                vw = max(100, scroll.viewport().width() - 16)
+                vh = max(100, scroll.viewport().height() - 16)
+                scaled = pixmap.scaled(
+                    vw, vh,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                img_label.resize(scaled.size())
+                img_label.setPixmap(scaled)
+                btn_toggle.setText("Skala 100%")
+            else:
+                img_label.resize(pixmap.size())
+                img_label.setPixmap(pixmap)
+                btn_toggle.setText("Dopasuj do okna")
+
+        btn_toggle = QPushButton("Skala 100%")
+        btn_toggle.clicked.connect(lambda: (scale_state.__setitem__("fit", not scale_state["fit"]), apply_scale()))
+        btn_close = QPushButton("Zamknij")
+        btn_close.clicked.connect(dialog.accept)
+
+        btn_row.addWidget(btn_toggle)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        orig_resize = scroll.resizeEvent
+        def on_scroll_resize(event):
+            orig_resize(event)
+            if scale_state["fit"]:
+                apply_scale()
+        scroll.resizeEvent = on_scroll_resize
+
+        apply_scale()
+        dialog.exec()
 
     def read_chip_id(self):
         device_arg = self.get_device_arg()
@@ -620,10 +768,10 @@ class MiniProGUI(QMainWindow, Ui_MiniProGUI):
             QMessageBox.warning(self, "File Not Found", f"File not found: {input_file}")
             return
 
-        skip_erase   = "-e" if self.skip_erase.isChecked()    else ""
-        skip_verify  = "-v" if self.skip_verify.isChecked()   else ""
-        no_id_error  = "-y" if self.no_id_error.isChecked()   else ""
-        no_size_error= "-s" if self.no_size_error.isChecked() else ""
+        skip_erase = "-e" if self.skip_erase.isChecked() else ""
+        skip_verify = "-v" if self.skip_verify.isChecked() else ""
+        no_id_error = "-y" if self.no_id_error.isChecked() else ""
+        no_size_error = "-s" if self.no_size_error.isChecked() else ""
 
         command = (
             f'{device_arg} -w "{input_file}" {self.get_memory_arg()} '
@@ -728,18 +876,18 @@ def main():
     app.setStyle('Fusion')
 
     palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window,          QColor(53, 53, 53))
-    palette.setColor(QPalette.ColorRole.WindowText,      Qt.GlobalColor.white)
-    palette.setColor(QPalette.ColorRole.Base,            QColor(25, 25, 25))
-    palette.setColor(QPalette.ColorRole.AlternateBase,   QColor(53, 53, 53))
-    palette.setColor(QPalette.ColorRole.ToolTipBase,     Qt.GlobalColor.white)
-    palette.setColor(QPalette.ColorRole.ToolTipText,     Qt.GlobalColor.white)
-    palette.setColor(QPalette.ColorRole.Text,            Qt.GlobalColor.white)
-    palette.setColor(QPalette.ColorRole.Button,          QColor(53, 53, 53))
-    palette.setColor(QPalette.ColorRole.ButtonText,      Qt.GlobalColor.white)
-    palette.setColor(QPalette.ColorRole.BrightText,      Qt.GlobalColor.red)
-    palette.setColor(QPalette.ColorRole.Link,            QColor(42, 130, 218))
-    palette.setColor(QPalette.ColorRole.Highlight,       QColor(42, 130, 218))
+    palette.setColor(QPalette.ColorRole.Window, QColor(53, 53, 53))
+    palette.setColor(QPalette.ColorRole.WindowText, Qt.GlobalColor.white)
+    palette.setColor(QPalette.ColorRole.Base, QColor(25, 25, 25))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(53, 53, 53))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, Qt.GlobalColor.white)
+    palette.setColor(QPalette.ColorRole.ToolTipText, Qt.GlobalColor.white)
+    palette.setColor(QPalette.ColorRole.Text, Qt.GlobalColor.white)
+    palette.setColor(QPalette.ColorRole.Button, QColor(53, 53, 53))
+    palette.setColor(QPalette.ColorRole.ButtonText, Qt.GlobalColor.white)
+    palette.setColor(QPalette.ColorRole.BrightText, Qt.GlobalColor.red)
+    palette.setColor(QPalette.ColorRole.Link, QColor(42, 130, 218))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor(42, 130, 218))
     palette.setColor(QPalette.ColorRole.HighlightedText, Qt.GlobalColor.black)
     app.setPalette(palette)
 

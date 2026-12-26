@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.4] - 2026-12-26 (improved by PaWol)
+
+### Technical
+- Removed last_device persistence and cleared device_combo on startup.
+- Captured minipro -d output, parsed image/ICP refs, searched img/, and added a zoomable diagram dialog.
+- Restricted img/ lookup to the script directory and silenced missing-file/ref logs.
+- Logged "Copy entire /img subfolder from original xgecu utility into minipro-gui main folder" when minipro -d references an image and img/ is missing.
+
 ## [1.3.3] - 2026-02-14
 
 ### Fixed
